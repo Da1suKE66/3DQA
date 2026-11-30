@@ -1,5 +1,6 @@
 # Local cloned upstream repos & datasets
 Live3DGSAvatar/
+third_party/
 datasets/
 renders/
 models/

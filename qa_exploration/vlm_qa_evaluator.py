@@ -100,7 +100,7 @@ SCORE_SUFFIX = (
 
 PAIRWISE_PROMPT_TEMPLATE = (
     "You are an expert perceptual quality judge for 3D Gaussian Splatting dynamic head avatars. "
-    "Compare Candidate A (first candidate image) and Candidate B (second candidate image) "
+    "Compare Candidate A and Candidate B shown above "
     "on {criterion}. {ref_note}"
     "Prioritize human-perceived realism, crispness of eyes/glasses/hair, geometric integrity, "
     "and clean contours without free-space haze over raw pixel smoothing. "
@@ -299,7 +299,14 @@ def make_contact_sheet(images: Sequence[Image.Image], max_cols: int = 4, tile_si
 def load_pil_images(paths: Sequence[Path], max_size: int = 512) -> List[Image.Image]:
     out: List[Image.Image] = []
     for p in paths:
-        im = Image.open(p).convert("RGB")
+        raw = Image.open(p)
+        if raw.mode in ("RGBA", "LA"):
+            arr = np.asarray(raw.convert("RGBA"))
+            mask = (arr[..., 3] > 250)[..., None]
+            rgb = np.where(mask, arr[..., :3], 0).astype(np.uint8)
+            im = Image.fromarray(rgb)
+        else:
+            im = raw.convert("RGB")
         if max(im.size) > max_size:
             im.thumbnail((max_size, max_size), Image.Resampling.BICUBIC)
         out.append(im)
@@ -317,6 +324,9 @@ class BaseVLMQABackend:
         images: Sequence[Image.Image],
         prompt: str,
         candidate_tokens: Sequence[str],
+        *,
+        image_labels: Optional[Sequence[str]] = None,
+        return_hidden: bool = False,
     ) -> Tuple[np.ndarray, float, Optional[np.ndarray]]:
         """Return (logits for candidate_tokens, full-vocab logsumexp, optional last hidden state)."""
         raise NotImplementedError
@@ -354,7 +364,7 @@ class HuggingFaceQwenVLBackend(BaseVLMQABackend):
         # and Qwen2_5_VLForConditionalGeneration in transformers >= 4.57.
         self.model = AutoModelForImageTextToText.from_pretrained(
             model_id,
-            torch_dtype=torch_dtype,
+            dtype=torch_dtype,
             device_map=device_map,
             trust_remote_code=True,
         )
@@ -365,6 +375,33 @@ class HuggingFaceQwenVLBackend(BaseVLMQABackend):
             self.model = self.model.merge_and_unload()
         self.model.eval()
         self._tokenizer = self.processor.tokenizer
+        self._patch_fast_vision_patch_embed()
+
+    def _patch_fast_vision_patch_embed(self) -> None:
+        """Replace non-overlapping Conv3d patch_embed with mathematically identical F.linear.
+
+        Works around a cuDNN bfloat16 Conv3d slowdown in PyTorch cu128 where a single
+        512x512 Qwen3-VL patch_embed call takes ~3.7s instead of ~1ms (>3000x speedup).
+        """
+        import types
+        import torch.nn.functional as F
+
+        visual = getattr(getattr(self.model, "model", self.model), "visual", None)
+        patch_embed = getattr(visual, "patch_embed", None)
+        proj = getattr(patch_embed, "proj", None)
+        if patch_embed is None or proj is None or not hasattr(proj, "weight"):
+            return
+        if proj.weight.ndim != 5:
+            return
+
+        def _fast_patch_embed_forward(mod, hidden_states):
+            w = mod.proj.weight
+            b = mod.proj.bias
+            flat_dim = mod.in_channels * mod.temporal_patch_size * mod.patch_size * mod.patch_size
+            x = hidden_states.reshape(-1, flat_dim).to(dtype=w.dtype)
+            return F.linear(x, w.reshape(mod.embed_dim, flat_dim), b)
+
+        patch_embed.forward = types.MethodType(_fast_patch_embed_forward, patch_embed)
 
     def _resolve_single_token_ids(self, tokens: Sequence[str]) -> List[int]:
         ids: List[int] = []
@@ -383,10 +420,20 @@ class HuggingFaceQwenVLBackend(BaseVLMQABackend):
         images: Sequence[Image.Image],
         prompt: str,
         candidate_tokens: Sequence[str],
+        *,
+        image_labels: Optional[Sequence[str]] = None,
+        return_hidden: bool = False,
     ) -> Tuple[np.ndarray, float, Optional[np.ndarray]]:
         import torch
 
-        content: List[Dict[str, Any]] = [{"type": "image", "image": im} for im in images]
+        content: List[Dict[str, Any]] = []
+        if image_labels is not None and len(image_labels) == len(images):
+            for lbl, im in zip(image_labels, images):
+                content.append({"type": "text", "text": lbl})
+                content.append({"type": "image", "image": im})
+        else:
+            for im in images:
+                content.append({"type": "image", "image": im})
         content.append({"type": "text", "text": prompt})
         messages = [{"role": "user", "content": content}]
         text = self.processor.apply_chat_template(
@@ -402,12 +449,22 @@ class HuggingFaceQwenVLBackend(BaseVLMQABackend):
         inputs = {k: v.to(device) if hasattr(v, "to") else v for k, v in inputs.items()}
 
         cand_ids = self._resolve_single_token_ids(candidate_tokens)
-        with torch.no_grad():
-            outputs = self.model(**inputs, use_cache=False, output_hidden_states=True)
+        fwd_kwargs: Dict[str, Any] = {
+            "use_cache": False,
+            "output_hidden_states": return_hidden,
+        }
+        if not return_hidden:
+            fwd_kwargs["logits_to_keep"] = 1
+        with torch.inference_mode():
+            outputs = self.model(**inputs, **fwd_kwargs)
             last_logits = outputs.logits[0, -1, :].float()
             full_lse = float(torch.logsumexp(last_logits, dim=-1).item())
             selected = last_logits[cand_ids].cpu().numpy().astype(np.float64)
-            hidden = outputs.hidden_states[-1][0, -1, :].float().cpu().numpy()
+            hidden = (
+                outputs.hidden_states[-1][0, -1, :].float().cpu().numpy()
+                if return_hidden and outputs.hidden_states is not None
+                else None
+            )
         return selected, full_lse, hidden
 
 
@@ -471,6 +528,9 @@ class ImageStatisticMockBackend(BaseVLMQABackend):
         images: Sequence[Image.Image],
         prompt: str,
         candidate_tokens: Sequence[str],
+        *,
+        image_labels: Optional[Sequence[str]] = None,
+        return_hidden: bool = False,
     ) -> Tuple[np.ndarray, float, Optional[np.ndarray]]:
         scores = [self._score_for_prompt(im, prompt) for im in images]
         if list(candidate_tokens) == [str(k) for k in range(1, 10)]:
@@ -561,7 +621,10 @@ class VLM3DGSQualityEvaluator:
                 rr_prompt = f"{base_desc} {REF_CUE_ADDENDUM}{SCORE_SUFFIX}"
                 for im in eval_imgs:
                     logits, full_lse, _ = self.backend.next_token_logits(
-                        [ref_image, im], rr_prompt, self.DIGITS
+                        [ref_image, im],
+                        rr_prompt,
+                        self.DIGITS,
+                        image_labels=["Real reference photo:", "3DGS rendered image to evaluate:"],
                     )
                     rr_scores.append(
                         compute_digit_expectation(
@@ -593,23 +656,38 @@ class VLM3DGSQualityEvaluator:
         criterion: str = "overall human-perceived realism, detail sharpness, and edge cleanliness",
         ref_image: Optional[Image.Image] = None,
     ) -> PairwiseComparisonResult:
-        """Position-debiased 2AFC pairwise judge via forward (A, B) and swapped (B, A) passes."""
-        ref_note = (f"The first image is a real reference photo. {REF_CUE_ADDENDUM} ") if ref_image else ""
+        """Position-debiased 2AFC pairwise judge via forward (A, B) and swapped (B, A) passes.
+
+        Uses interleaved image labels (`Reference Photo`, `Candidate A`, `Candidate B`) and
+        symmetric logit-space debiasing `0.5 * (diff_fwd + diff_rev)` to cancel additive
+        position bias cleanly without sigmoid saturation.
+        """
+        ref_note = (f"{REF_CUE_ADDENDUM} ") if ref_image else ""
         prompt = PAIRWISE_PROMPT_TEMPLATE.format(criterion=criterion, ref_note=ref_note)
+        labels = (
+            ["Real reference photo:", "Candidate A:", "Candidate B:"]
+            if ref_image is not None
+            else ["Candidate A:", "Candidate B:"]
+        )
 
         # Forward order: [optional ref, A, B]
         imgs_fwd = ([ref_image] if ref_image is not None else []) + [img_a, img_b]
-        logits_fwd, _, _ = self.backend.next_token_logits(imgs_fwd, prompt, ["A", "B"])
+        logits_fwd, _, _ = self.backend.next_token_logits(
+            imgs_fwd, prompt, ["A", "B"], image_labels=labels
+        )
         diff_fwd = float(logits_fwd[0] - logits_fwd[1]) / max(self.temperature, 1e-6)
         p_fwd = 1.0 / (1.0 + math.exp(-np.clip(diff_fwd, -40.0, 40.0)))
 
         # Swapped order: [optional ref, B, A] -> "B" corresponds to method_a
         imgs_rev = ([ref_image] if ref_image is not None else []) + [img_b, img_a]
-        logits_rev, _, _ = self.backend.next_token_logits(imgs_rev, prompt, ["A", "B"])
+        logits_rev, _, _ = self.backend.next_token_logits(
+            imgs_rev, prompt, ["A", "B"], image_labels=labels
+        )
         diff_rev = float(logits_rev[1] - logits_rev[0]) / max(self.temperature, 1e-6)
         p_rev = 1.0 / (1.0 + math.exp(-np.clip(diff_rev, -40.0, 40.0)))
 
-        p_debiased = 0.5 * (p_fwd + p_rev)
+        diff_debiased = 0.5 * (diff_fwd + diff_rev)
+        p_debiased = 1.0 / (1.0 + math.exp(-np.clip(diff_debiased, -40.0, 40.0)))
         winner = name_a if p_debiased >= 0.5 else name_b
         return PairwiseComparisonResult(
             method_a=name_a,
